@@ -1,0 +1,254 @@
+// Main Prisma schema — master registry + shared RADIUS tables.
+// In production the RADIUS tables live in MySQL/Postgres that FreeRADIUS reads
+// directly; here in the sandbox they live in the same SQLite file for demo
+// purposes. The architectural split (per-tenant billing DBs + one shared
+// RADIUS DB) is preserved via the separate tenant-schema.prisma.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Master registry ──────────────────────────────────────────────────────────
+// The only globally-shared non-RADIUS store. Maps tenant identity to its
+// billing DB file and holds registered NAS IPs for RADIUS → tenant attribution.
+
+model Tenant {
+  id           String   @id @default(cuid())
+  slug         String   @unique // URL-safe identifier, used in ?tenant= query
+  name         String
+  status       String   @default("active") // active | suspended
+  contactEmail String?
+  dbFile       String // relative path to per-tenant SQLite file
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  nasIps       NasIp[]
+  users        TenantUser[]
+  portalConfig PortalConfig?
+}
+
+// Global key-value settings store (currency, branding defaults, etc.).
+// Keyed by `key` — e.g. "currency.code", "currency.symbol", "currency.locale".
+model Setting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
+
+// ─── Authentication Routing Index ────────────────────────────────────────────
+// Centralized index in the shared registry that maps identifiers (email/phone)
+// to their tenant. This enables O(1) login resolution — instead of scanning
+// every tenant DB, we look up the identifier here, get the tenantId, then open
+// only that one tenant DB to verify the password.
+//
+// This table stores NO passwords and NO business data — only routing info:
+//   identifier (email or phone) → tenantId, tenantSlug, role, status
+//
+// Sync rules:
+//   - Create operator  → INSERT into StaffIndex
+//   - Update operator  → UPDATE StaffIndex (email/status changes)
+//   - Delete operator  → DELETE from StaffIndex
+//   - Create agent     → INSERT into StaffIndex
+//   - Update agent     → UPDATE StaffIndex (phone/status changes)
+//   - Delete agent     → DELETE from StaffIndex
+//   - Mint voucher     → INSERT into ClientIndex
+//   - Voucher expires  → DELETE from ClientIndex (or mark expired)
+
+model StaffIndex {
+  id          String   @id @default(cuid())
+  identifier  String   // email (lowercase) for operators, phone (normalized) for agents
+  tenantId    String   // references Tenant.id (not enforced to avoid cross-DB FK issues)
+  tenantSlug  String   // denormalized for convenience (avoids extra join)
+  role        String   // 'operator' | 'agent'
+  status      String   @default("active") // 'active' | 'suspended' | 'pending'
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([identifier, role])
+  @@index([identifier])
+  @@index([tenantId])
+}
+
+// Client auth index — maps phone + voucher code to a tenant.
+// Used by /client login to identify which tenant DB to check.
+// Populated when a voucher is minted (payment success → voucher created).
+model ClientIndex {
+  id          String   @id @default(cuid())
+  phone       String   // customer phone number (normalized)
+  voucher     String   // voucher code (the RADIUS username)
+  tenantId    String
+  tenantSlug  String
+  createdAt   DateTime @default(now())
+
+  @@unique([phone, voucher])
+  @@index([phone])
+  @@index([voucher])
+  @@index([tenantId])
+}
+
+// Per-tenant client portal branding. Each tenant can customize the look and
+// content of their customer-facing portal (/?client=<slug>): logo, colors,
+// welcome text, and connection instructions. Falls back to defaults if absent.
+model PortalConfig {
+  tenantId              String   @id
+  logoDataUrl           String?  // base64 data URL (max ~1MB; PNG/SVG/JPG)
+  primaryColor          String   @default("#059669") // emerald-600
+  welcomeHeading        String   @default("WiFi Voucher Portal")
+  welcomeMessage        String   @default("Enter your phone number and voucher code to view your active vouchers.")
+  connectInstructions   String   @default("1. Connect to the WiFi network.\n2. Open any website — you'll be redirected to the login page.\n3. Enter your voucher code as username and the password shown here.\n4. You're online!")
+  footerText            String   @default("Powered by Hotspot Billing")
+  updatedAt             DateTime @updatedAt
+  tenant                Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+}
+
+// Prepaid credit store — the "credit amount" data store pattern.
+// Lives in the shared RADIUS DB (not per-tenant SQLite) because FreeRADIUS
+// needs to read/modify it at auth time via a stored procedure. Each voucher
+// gets a credit row when minted; the stored procedure deducts at auth and
+// refunds unused time at Accounting-Stop.
+//
+// In production (MySQL/Postgres), a stored procedure `deduct_credit` is called
+// by rlm_sql in the authorize section. SQLite (sandbox) doesn't support stored
+// procedures, so the deduction is simulated via the app API for demo purposes.
+model UserCredit {
+  id                   String    @id @default(cuid())
+  tenantId             String
+  username             String    // voucher code (the RADIUS username)
+  creditSeconds        Int       // remaining credit — what the SP deducts from
+  totalGrantedSeconds  Int       @default(0) // cumulative time ever granted
+  totalUsedSeconds     Int       @default(0) // cumulative time consumed
+  lastGrantedAt        DateTime?
+  lastUsedAt           DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  @@unique([tenantId, username])
+  @@index([tenantId])
+}
+
+// Per-tenant operator accounts. Each tenant's staff log in here to manage
+// their own hotspot business (plans, vouchers, orders, payments) without
+// access to other tenants' data. Passwords are hashed with scrypt
+// (Node crypto, no extra deps). Sessions are HMAC-signed tokens (lib/auth.ts).
+model TenantUser {
+  id           String   @id @default(cuid())
+  tenantId     String
+  email        String
+  passwordHash String // scrypt hash, format: salt:hash (both hex)
+  name         String?
+  role         String   @default("admin") // admin | staff
+  createdAt    DateTime @default(now())
+  tenant       Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, email])
+}
+
+model NasIp {
+  id        String   @id @default(cuid())
+  tenantId  String
+  ip        String
+  label     String?
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([tenantId, ip])
+  @@index([ip])
+}
+
+// ─── FreeRADIUS-compatible tables (with tenant_id added) ──────────────────────
+// FreeRADIUS's default queries use explicit column lists, so the extra
+// tenant_id column is invisible to radiusd. Every INSERT the app does sets it;
+// every reporting query filters on it.
+// In production these would be MySQL/Postgres with the stock FreeRADIUS schema
+// plus an ALTER to add tenant_id. Here they're SQLite for the sandbox.
+
+model RadCheck {
+  id        Int     @id @default(autoincrement())
+  tenantId  String
+  username  String
+  attribute String
+  op        String  @default(":=")
+  value     String
+  createdAt DateTime @default(now())
+
+  @@unique([tenantId, username, attribute])
+  @@index([tenantId, username])
+}
+
+model RadUserGroup {
+  id        Int     @id @default(autoincrement())
+  tenantId  String
+  username  String
+  groupname String
+  priority  Int     @default(1)
+  createdAt DateTime @default(now())
+
+  @@unique([tenantId, username, groupname])
+  @@index([tenantId, username])
+}
+
+model RadGroupCheck {
+  id        Int     @id @default(autoincrement())
+  tenantId  String
+  groupname String
+  attribute String
+  op        String  @default(":=")
+  value     String
+
+  @@unique([tenantId, groupname, attribute])
+}
+
+model RadGroupReply {
+  id        Int     @id @default(autoincrement())
+  tenantId  String
+  groupname String
+  attribute String
+  op        String  @default("=")
+  value     String
+
+  @@unique([tenantId, groupname, attribute])
+}
+
+model RadAcct {
+  id               Int      @id @default(autoincrement())
+  tenantId         String
+  acctSessionId    String
+  username         String?
+  nasIpAddress     String
+  acctStartTime    DateTime?
+  acctStopTime     DateTime?
+  acctSessionTime  Int?
+  acctInputOctets  BigInt?
+  acctOutputOctets BigInt?
+  createdAt        DateTime @default(now())
+
+  @@index([tenantId, username])
+  @@index([tenantId])
+}
+
+// FreeRADIUS `nas` table — what radiusd reads to know which NAS devices
+// to accept Access-Requests from. This is the SQL-based equivalent of
+// clients.conf; the advantage is that changes take effect immediately without
+// restarting radiusd (radiusd queries this table on each request).
+//
+// Fields mirror the clients.conf client stanza. See the FreeRADIUS docs for
+// clients.conf for full semantics.
+model Nas {
+  id                          Int     @id @default(autoincrement())
+  nasname                     String  @unique // client IP or hostname
+  shortname                   String? // human-friendly name for logs
+  type                        String  @default("other") // nastype: mikrotik | cisco | other | ...
+  secret                      String  // shared secret for packet auth
+  // Require Message-Authenticator in all requests from this client.
+  // Critical for Blast-RADIUS (CVE-2024-3596) mitigation. Default ON.
+  requireMessageAuthenticator Boolean @default(true)
+  // Source IP for responses (multi-homed servers). Optional.
+  srcIpaddr                   String?
+  // Virtual server to route this client's requests to. Enables per-tenant
+  // isolation when each tenant has its own virtual server. Optional.
+  virtualServer               String?
+}

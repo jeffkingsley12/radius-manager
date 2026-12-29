@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-check:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: "file:./db/custom.db"
+      TENANT_DATABASE_URL: "file:./db/tenants/template.db"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund --legacy-peer-deps
+      - name: Validate and generate Prisma schemas
+        run: |
+          npx prisma validate
+          npx prisma validate --schema=prisma/tenant-schema.prisma
+          npx prisma generate
+          npx prisma generate --schema=prisma/tenant-schema.prisma
+      - name: Build Next.js production bundle
+        run: npm run build

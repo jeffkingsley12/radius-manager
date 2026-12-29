@@ -1,0 +1,146 @@
+// Per-tenant billing schema — applied to each tenant's own SQLite file.
+// This is the "SQLite per tenant" half of the architecture: plans, orders,
+// payments live in isolation per tenant. The RADIUS tables (radcheck etc.)
+// stay on the shared backend and are NOT modeled here.
+//
+// Generated client lives at src/lib/generated/tenant-client.
+// Tenant DB files are created on-demand by lib/tenant-db.ts (runs
+// `prisma db push --schema=prisma/tenant-schema.prisma` against the new file).
+
+generator tenantclient {
+  provider = "prisma-client-js"
+  output   = "../src/lib/generated/tenant-client"
+}
+
+datasource tenantdb {
+  provider = "sqlite"
+  url      = env("TENANT_DATABASE_URL")
+}
+
+model Plan {
+  id                    String   @id @default(cuid())
+  name                  String
+  priceUgx              Int
+  radiusGroup           String   @unique
+  sessionTimeoutSeconds Int
+  dataLimitBytes        BigInt
+  validitySeconds       Int // calendar expiry window from purchase
+  // Max concurrent sessions per voucher (FreeRADIUS Simultaneous-Use check
+  // attribute). Default 1 — prevents voucher sharing. Set to 0 or null for
+  // unlimited. Requires rlm_checkrad in FreeRADIUS post-auth to enforce.
+  simultaneousUse       Int?
+  active                Boolean  @default(true)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+  orders                Order[]
+}
+
+model Order {
+  id            String    @id @default(cuid())
+  transactionId String    @unique // provider's transaction reference — TOCTOU guard
+  phone         String
+  planId        String
+  plan          Plan      @relation(fields: [planId], references: [id])
+  radiusGroup   String // snapshot at purchase time
+  status        String    @default("pending") // pending | completed | failed
+  voucher       String?   @unique // set when voucher is minted
+  provider      String? // mtn | airtel
+  amountUgx     Int?
+  createdAt     DateTime  @default(now())
+  completedAt   DateTime?
+}
+
+model Payment {
+  id            String   @id @default(cuid())
+  transactionId String   @unique
+  phone         String
+  voucher       String
+  amountUgx     Int
+  status        String   @default("completed") // completed | refunded
+  provider      String // mtn | airtel
+  createdAt     DateTime @default(now())
+}
+
+// ─── Agents (resellers) ──────────────────────────────────────────────────────
+// Agents are resellers who sell vouchers on behalf of the tenant. They get a
+// commission on each sale + a float balance (prepaid credit they use to buy
+// vouchers at a discount).
+model Agent {
+  id              String   @id @default(cuid())
+  name            String
+  phone           String   @unique // normalized to international format (2567xxxxxxxx)
+  passwordHash    String?  // scrypt hash (for agent portal login); null = no login yet
+  email           String?
+  status          String   @default("active") // active | suspended | pending | archived
+  commissionRate  Float    @default(0.10) // 10% commission on each sale
+  // floatBalance is now DERIVED from the ledger: SUM(AgentLedger.amount).
+  // We keep it as a cached field for performance (updated on each ledger entry),
+  // but the source of truth is the ledger.
+  floatBalance    Int      @default(0) // cached = SUM(ledger.amount) for this agent
+  totalSales      Int      @default(0) // cumulative sales count
+  totalCommission Int      @default(0) // cumulative commission earned in USh
+  notes           String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  sales           AgentSale[]
+  ledger          AgentLedger[]
+}
+
+// ─── Agent Ledger (append-only financial ledger) ────────────────────────────
+// Every financial transaction that affects an agent's float is recorded here.
+// This is the source of truth for the agent's balance — floatBalance on Agent
+// is just a cached sum for performance.
+//
+// Entry types:
+//   TOPUP       — operator adds credit to agent's float (positive amount)
+//   SALE        — agent sells a voucher, float debited at wholesale price (negative)
+//   REFUND      — voucher refunded, float credited back (positive)
+//   ADJUSTMENT  — manual correction by operator (positive or negative)
+//   REVERSAL    — reverses a previous entry (references original entry)
+//   COMMISSION  — commission credited to agent's earnings (positive, separate from float)
+//   WITHDRAWAL  — agent withdraws float to mobile money (negative)
+//
+// The ledger is append-only — entries are never deleted or modified. Corrections
+// are made via REVERSAL entries that reference the original. This ensures a
+// complete audit trail for financial reconciliation.
+model AgentLedger {
+  id          String   @id @default(cuid())
+  agentId     String
+  agent       Agent    @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  type        String   // TOPUP | SALE | REFUND | ADJUSTMENT | REVERSAL | COMMISSION | WITHDRAWAL
+  amount      Int      // positive = credit, negative = debit
+  reference   String?  // e.g., order ID, sale ID, or operator note
+  createdBy   String   // 'system' | 'operator' | agent name
+  notes       String?
+  createdAt   DateTime @default(now())
+
+  // For reversals — references the original entry being reversed
+  reversesId  String?
+
+  @@index([agentId])
+  @@index([type])
+  @@index([createdAt])
+}
+
+// ─── Agent Sales (each sale records historical commission) ───────────────────
+// Each sale records the commissionRate + commissionAmount AT THE TIME OF SALE.
+// This ensures historical reports remain accurate even if the agent's
+// commissionRate is changed later.
+model AgentSale {
+  id              String   @id @default(cuid())
+  agentId         String
+  agent           Agent    @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  orderId         String?
+  voucherCode     String
+  retailPrice     Int // price the customer paid (USh)
+  wholesalePrice  Int // price the agent paid from float (USh)
+  // Historical commission snapshot — the rate + amount at the time of sale.
+  // This ensures reports stay correct even if the agent's rate changes later.
+  commissionRate  Float // snapshot of agent.commissionRate at sale time
+  commission      Int // = retailPrice - wholesalePrice (USh)
+  createdAt       DateTime @default(now())
+
+  @@index([agentId])
+  @@index([createdAt])
+}
+
