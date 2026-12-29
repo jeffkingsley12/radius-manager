@@ -13,3 +13,4 @@ prisma/db/
 *.log
 coverage/
 .DS_Store
+*.tsbuildinfo
