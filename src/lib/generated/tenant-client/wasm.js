@@ -199,7 +199,7 @@ const config = {
       "value": "prisma-client-js"
     },
     "output": {
-      "value": "/home/jeff/.gemini/antigravity/brain/3d9bdcbe-b24b-4cb3-8dad-27b0c9b924c6/scratch/pos-radius-export/radius-manager/src/lib/generated/tenant-client",
+      "value": "/home/jeff/.gemini/antigravity/brain/3d9bdcbe-b24b-4cb3-8dad-27b0c9b924c6/scratch/kc-and-deps/radius-manager/src/lib/generated/tenant-client",
       "fromEnvVar": null
     },
     "config": {
@@ -213,7 +213,7 @@ const config = {
       }
     ],
     "previewFeatures": [],
-    "sourceFilePath": "/home/jeff/.gemini/antigravity/brain/3d9bdcbe-b24b-4cb3-8dad-27b0c9b924c6/scratch/pos-radius-export/radius-manager/prisma/tenant-schema.prisma",
+    "sourceFilePath": "/home/jeff/.gemini/antigravity/brain/3d9bdcbe-b24b-4cb3-8dad-27b0c9b924c6/scratch/kc-and-deps/radius-manager/prisma/tenant-schema.prisma",
     "isCustomOutput": true
   },
   "relativeEnvPaths": {
